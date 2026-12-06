@@ -38,6 +38,8 @@ const ClassificationSchema = z.object({
       sensitive: z.boolean(),
       story_key: z.string(),
       fun_appeal: z.number(),
+      // Only for sport: is it about Ireland's own sport, or just Irish people playing abroad?
+      sport_scope: z.string(),
     }),
   ),
 });
@@ -55,6 +57,8 @@ For every item decide:
 - sensitive: true for crime, court cases, deaths, allegations against named people, or anything with legal or defamation risk.
 - fun_appeal: 0 none, 1 mildly interesting, 2 a fun read that many readers would enjoy or share, 3 a must-read fun story or a big event/concert/festival announcement. Only for light stories (category entertainment, culture or sport); serious news gets 0.
 - category "entertainment": concerts, gigs, festivals, events and things to do, nightlife, food and drink, TV/film/music, celebrities and quirky or feel-good stories.
+- SPORT RULE (strict): readers only want sport that happens in Ireland or Northern Ireland or is about Irish teams. Relevant sport: GAA (Gaelic football, hurling, camogie), League of Ireland and Irish/NI club football, Ireland and Northern Ireland national teams (football, rugby, cricket, hockey etc.), the Irish provinces and clubs in rugby (Leinster, Munster, Ulster, Connacht), and events held in Ireland (e.g. the Irish Open, Irish horse racing festivals, a match played in Dublin or Belfast). NOT relevant: individual Irish or Northern Irish athletes competing abroad (e.g. Irish golfers at the Australian Open or a US tour event, an Irish boxer or tennis player in a foreign tournament, Irish players at English or Scottish clubs), and foreign leagues or events with only an Irish name in them. Exception: a truly historic national moment (e.g. an Olympic medal, a major championship or world title won by an Irish athlete) is relevant.
+- sport_scope: for sport stories, one of "irish_event" (held in Ireland/NI), "irish_team" (Irish national team, province, county or club), "historic_irish_win" (Olympic medal, major or world title for an Irish athlete), "irish_individual_abroad" (an Irish athlete in a foreign event, not historic), "foreign" (no real Irish angle). For non-sport stories use "not_sport".
 - story_key: a short lowercase English key describing the underlying event (e.g. "budget-2027-tax-bands", "dublin-airport-passenger-cap"), so that two articles about the same event from different outlets get the same key.`;
 
 export async function classifyItems(
@@ -79,6 +83,7 @@ export async function classifyItems(
       immigrant_relevance: clamp(c.immigrant_relevance, 0, 3),
       importance: clamp(c.importance, 1, 5),
       fun_appeal: clamp(c.fun_appeal, 0, 3),
+      sport_scope: c.sport_scope.trim().toLowerCase(),
     }));
   } catch (e) {
     console.warn("  classification batch failed:", String(e).slice(0, 300));

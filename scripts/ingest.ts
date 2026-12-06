@@ -12,6 +12,7 @@ import { createHash } from "node:crypto";
 import { SOURCES, type Source } from "./sources";
 import { fetchFeed, type FeedItem } from "./lib/feeds";
 import { extractArticleText } from "./lib/extract";
+import { isIrishSport } from "./lib/sport";
 import { checkNovelty, classifyItems, cleanArticle, writeArticle, WRITER_MODEL, WRITER_MODEL_IMPORTANT, type Classification } from "./lib/ai";
 import { adminDb } from "./lib/db";
 import { envBool, envInt } from "./lib/env";
@@ -157,7 +158,7 @@ async function main() {
     const c = classes.get(it.url);
     if (!c) continue; // not classified this time; stays "new" and is retried next run
     const s = sourceById.get(it.sourceId)!;
-    const status = c.relevant && (c.importance >= MIN_IMPORTANCE || isFun(c)) ? "candidate" : "skipped";
+    const status = c.relevant && isIrishSport(c) && (c.importance >= MIN_IMPORTANCE || isFun(c)) ? "candidate" : "skipped";
     await db
       .from("raw_items")
       .update({ status, category: c.category, importance: c.importance, immigrant_relevance: c.immigrant_relevance, sensitive: c.sensitive, story_key: c.story_key })

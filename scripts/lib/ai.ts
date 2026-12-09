@@ -4,6 +4,7 @@ import { zodOutputFormat } from "@anthropic-ai/sdk/helpers/zod";
 import { betaZodOutputFormat } from "@anthropic-ai/sdk/helpers/beta/zod";
 import { CATEGORIES } from "../../src/lib/categories";
 import { applyWordFixes, findMixedWords, fixPersian } from "./fa-fixes";
+import { describeStageIssues, findStageUpgrades, STAGE_RULES } from "./fidelity";
 
 const client = new Anthropic(); // reads ANTHROPIC_API_KEY
 
@@ -180,6 +181,7 @@ const STYLE_GUIDE = `
 WHO YOU ARE WHEN YOU WRITE
 - Write like a Persian-speaking immigrant who has lived in Ireland for 1–2 years: you read the English news, understood it completely, and now retell it in Persian so that other Persian speakers understand what really happened and why it matters to them. Never a literal translation: think about what the story means, then say it the way you would explain it to a friend, in clear, natural, well-written Persian.
 - Keep the meaning exactly as in the source. Retelling in your own words never means changing, adding or guessing facts.
+${STAGE_RULES}
 
 EXPLAIN IRELAND-SPECIFIC TERMS (very important)
 - Explain ONLY things that are specific to Ireland and that an Iranian who recently moved here may not know: Irish organisations, agencies and public bodies (especially acronyms, e.g. RTB, HAP, HIQA, Tusla, IHREC, NTA, CSO, SUSI, ESB), Irish institutions and offices (Dáil, Seanad, Oireachtas, TD, Ceann Comhairle, Ard Fheis), Irish schemes, documents and procedures (Garda vetting, Leaving Cert, PPS, IRP, Stamp 4, live register, tracker mortgage, USC, LPT), Irish sports and culture words (GAA, hurling, camogie) and Irish-language names.
@@ -321,6 +323,8 @@ export async function writeArticle(input: {
   voice?: string;
   /** This is an update to an earlier article: lead with what is new. */
   updateOf?: { title_fa: string; new_facts: string };
+  /** Meaning errors a fact-check found in an earlier draft; the writer must not repeat them. */
+  fixNotes?: string[];
 }): Promise<WrittenArticle | null> {
   // The small model occasionally returns broken JSON; one retry fixes almost all of those.
   for (let attempt = 1; attempt <= 2; attempt++) {
@@ -361,6 +365,9 @@ async function writeArticleOnce(input: Parameters<typeof writeArticle>[0]): Prom
           content:
             (input.updateOf
               ? `THIS IS AN UPDATE to a story we already published as «${input.updateOf.title_fa}». The new development: ${input.updateOf.new_facts}\nThe title and the first paragraph must be about the new development, not repeat the old story. Mention the background only briefly.\n\n`
+              : "") +
+            (input.fixNotes?.length
+              ? `A FACT-CHECK OF YOUR PREVIOUS DRAFT OF THIS STORY FOUND THESE MEANING ERRORS. Write the whole article again from the source and make sure none of them appear in any field (title, summary, body, social posts):\n${input.fixNotes.map((n) => `- ${n}`).join("\n")}\n\n`
               : "") +
             `Source: ${input.sourceName}\nPublished: ${input.publishedAt}\nOriginal headline: ${input.title}\n\n<source_text>\n${input.text}\n</source_text>`,
         },
@@ -632,4 +639,172 @@ export function applyNameStyle(text: string, names: { persian: string; english: 
     out = out.replace(new RegExp(`(?<![\\u0621-\\u06D3])${esc}(?![\\u0621-\\u06D3])`, "g"), english);
   }
   return out;
+}
+
+// ---------------------------------------------------------------------------
+// 5) Fidelity: does the Persian say exactly what the source says?
+// ---------------------------------------------------------------------------
+
+/** Fact-check model. Everyday stories use the cheap model; important ones a stronger one. */
+export const FIDELITY_MODEL = process.env.FIDELITY_MODEL ?? CLASSIFIER_MODEL;
+export const FIDELITY_MODEL_IMPORTANT = process.env.FIDELITY_MODEL_IMPORTANT ?? "claude-sonnet-5-5";
+
+const ISSUE_TYPES = [
+  "legislative_stage",
+  "certainty_or_modality",
+  "planned_vs_done",
+  "who_did_what",
+  "number_date_or_amount",
+  "negation_or_reversal",
+  "claim_presented_as_fact",
+  "added_fact",
+  "missing_key_qualifier",
+  "other",
+] as const;
+
+const FidelitySchema = z.object({
+  issues: z.array(
+    z.object({
+      field: z.string(),
+      type: z.enum(ISSUE_TYPES),
+      severity: z.enum(["critical", "minor"]),
+      persian_quote: z.string(),
+      source_says: z.string(),
+      problem: z.string(),
+    }),
+  ),
+  /** One Persian sentence for readers, used only when a published article is corrected. */
+  correction_fa: z.string(),
+});
+export type FidelityIssue = z.infer<typeof FidelitySchema>["issues"][number];
+export type FidelityResult = {
+  /** true = no critical meaning error found. */
+  ok: boolean;
+  issues: FidelityIssue[];
+  correction_fa: string;
+  /** false when the AI check could not run (only the deterministic guard was applied). */
+  aiChecked: boolean;
+};
+
+const FIDELITY_SYSTEM = `You are the fact-checker of «اخبار ایرلند به فارسی», a Persian news site for immigrants in Ireland. Readers make real decisions (visas, citizenship, rent, jobs) from what we publish, so one wrong meaning destroys their trust.
+
+You get the English SOURCE and our PERSIAN article (title, summary, body and social posts). The Persian is deliberately written in natural, non-literal Persian and may add short general definitions of Irish terms and one general sentence on how a process works; that is fine. Your only job is to find places where the Persian says something DIFFERENT from the source.
+
+Check every field, including the title and the social posts, claim by claim:
+- legislative_stage: the Persian puts a law or policy at a later stage than the source (plan/proposal → Cabinet approval or "green light" → general scheme → bill published → Dáil/Seanad stages → passed → signed into law → in force). In particular «تصویب» means voted through by a parliament/assembly/council; it is WRONG for government or Cabinet approval, a green light, sign-off or backing. «قانون جدید» is wrong for a bill or a plan.
+- certainty_or_modality: may/could/expected/likely/plans/considering written as will/did/decided, or the reverse.
+- planned_vs_done: something planned, promised, proposed or due written as already done or already in effect, or the reverse.
+- who_did_what: the wrong actor (a minister's proposal as a government decision, a report's recommendation as policy, the wrong organisation or person).
+- number_date_or_amount: any number, date, amount, percentage or deadline that differs, or "up to"/"about" turned into an exact figure.
+- negation_or_reversal: meaning flipped.
+- claim_presented_as_fact: an allegation, claim or opinion presented as an established fact.
+- added_fact: a fact, number, name, date or prediction about this story that is not in the source (general definitions of terms are allowed).
+- missing_key_qualifier: a condition, exception or limit that changes who is affected or what they must do was dropped (e.g. "for new applicants only", "if the bill passes", "from 2027").
+
+severity "critical": a reader would believe something false about what happened, what was decided, what the rules are or what they must do. Every legislative_stage, planned_vs_done, negation_or_reversal and wrong number/date is critical. "minor": small nuance that does not mislead.
+Do NOT report style, word choice, transliteration, punctuation, length, or omitted minor details. If the Persian is faithful, return an empty list. Never invent problems.
+
+For each issue: field (title_fa, summary_fa, body_fa, telegram_post, x_post, instagram_caption or whatsapp_post), persian_quote (copied exactly from the Persian), source_says (the exact English words), problem (one short English sentence).
+correction_fa: if there is at least one critical issue, ONE short neutral Persian sentence for readers that says what the earlier version got wrong and what is correct, e.g. «در نسخه قبلی این خبر به اشتباه نوشته شده بود که تغییر قوانین شهروندی تصویب شده است؛ در واقع دولت فقط با طرح آن موافقت کرده و لایحه هنوز باید در پارلمان تصویب شود.» Persian digits. Otherwise "".`;
+
+type CheckedFields = Pick<
+  WrittenArticle,
+  "title_fa" | "summary_fa" | "body_fa" | "telegram_post" | "x_post" | "instagram_caption" | "whatsapp_post"
+>;
+
+function fieldsOf(a: CheckedFields): Record<string, string> {
+  return {
+    title_fa: a.title_fa,
+    summary_fa: a.summary_fa,
+    body_fa: a.body_fa,
+    telegram_post: a.telegram_post,
+    x_post: a.x_post,
+    instagram_caption: a.instagram_caption,
+    whatsapp_post: a.whatsapp_post,
+  };
+}
+
+/**
+ * Compares the Persian article's claims with the source. Combines a deterministic guard
+ * (stage words with no support in the source) with an AI claim-by-claim comparison.
+ */
+export async function checkFidelity(
+  source: { title: string; text: string },
+  a: CheckedFields,
+  opts: { important?: boolean } = {},
+): Promise<FidelityResult> {
+  const fields = fieldsOf(a);
+  const sourceText = `${source.title}\n\n${source.text}`;
+  const guard: FidelityIssue[] = findStageUpgrades(sourceText, fields).map((g) => ({
+    field: g.field,
+    type: "legislative_stage",
+    severity: "critical",
+    persian_quote: g.quote,
+    source_says: "(no word in the source says it was passed, became law or is in force)",
+    problem: describeStageIssues([g])[0],
+  }));
+  const model = opts.important ? FIDELITY_MODEL_IMPORTANT : FIDELITY_MODEL;
+  let ai: z.infer<typeof FidelitySchema> | null = null;
+  try {
+    const res = await client.messages.parse({
+      model,
+      max_tokens: 8000,
+      output_config: { effort: "medium", format: zodOutputFormat(FidelitySchema) },
+      system: FIDELITY_SYSTEM,
+      messages: [
+        {
+          role: "user",
+          content: `<source>\nHeadline: ${source.title}\n\n${source.text}\n</source>\n\n<persian_article>\n${JSON.stringify(fields, null, 1)}\n</persian_article>`,
+        },
+      ],
+    });
+    if (res.stop_reason !== "refusal" && res.stop_reason !== "max_tokens") ai = res.parsed_output ?? null;
+  } catch (e) {
+    console.warn("  fidelity check failed:", String(e).slice(0, 300));
+  }
+  const issues = [...guard, ...(ai?.issues ?? [])];
+  const critical = issues.filter((i) => i.severity === "critical");
+  let correction = ai?.correction_fa?.trim() ?? "";
+  if (critical.length && !correction && guard.length)
+    correction = "در نسخه قبلی این خبر، مرحله قانونی موضوع به اشتباه جلوتر از آنچه منبع گفته بود نوشته شده بود؛ متن بر اساس منبع اصلاح شده است.";
+  return { ok: critical.length === 0, issues, correction_fa: fixPersian(correction), aiChecked: ai !== null };
+}
+
+export function formatIssues(issues: FidelityIssue[]): string {
+  return issues
+    .map((i) => `[${i.severity}/${i.type}] ${i.field}: «${i.persian_quote}» — source: "${i.source_says}" — ${i.problem}`)
+    .join("\n");
+}
+
+/**
+ * Write → clean → fact-check; if a critical meaning error is found, write once more with the
+ * errors as feedback and check again. Callers must not publish when `fidelity.ok` is false.
+ */
+export async function writeVerified(
+  input: Parameters<typeof writeArticle>[0],
+  opts: { important?: boolean } = {},
+): Promise<{ article: WrittenArticle; fidelity: FidelityResult } | null> {
+  const source = { title: input.title, text: input.text };
+  let notes: string[] = [];
+  let last: { article: WrittenArticle; fidelity: FidelityResult } | null = null;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const w = await writeArticle({ ...input, fixNotes: notes.length ? notes : input.fixNotes });
+    const article = w && (await cleanArticle(w));
+    if (!article) return last;
+    const fidelity = await checkFidelity(source, article, opts);
+    last = { article, fidelity };
+    if (fidelity.ok) {
+      if (attempt > 1) console.log("  ✓ fidelity fixed on the second draft");
+      return last;
+    }
+    const critical = fidelity.issues.filter((i) => i.severity === "critical");
+    console.warn(`  ✗ fidelity (draft ${attempt}):\n${formatIssues(critical)}`);
+    notes = critical.map((i) => `${i.field}: «${i.persian_quote}» is wrong. The source says: "${i.source_says}". ${i.problem}`);
+  }
+  // Still wrong after a second draft: tell the editor why it was held back.
+  if (last) {
+    const why = `بررسی وفاداری به منبع خطا پیدا کرد؛ منتشر نشد:\n${formatIssues(last.fidelity.issues.filter((i) => i.severity === "critical"))}`;
+    last.article.notes_for_editor = [why, last.article.notes_for_editor].filter(Boolean).join("\n");
+  }
+  return last;
 }

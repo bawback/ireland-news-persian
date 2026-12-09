@@ -1,0 +1,62 @@
+name: Correct a published article (meaning check)
+
+on:
+  workflow_dispatch:
+    inputs:
+      match:
+        description: "Text in the Persian title, English source title or link (e.g. شهروندی or citizenship). Empty = check every recent article"
+        default: ""
+      slug:
+        description: "Or one exact article slug"
+        default: ""
+      days:
+        description: "How many days back to look (empty = 30 with match/slug, 7 for a full check)"
+        default: ""
+      apply:
+        description: "Save the corrections (otherwise only report)"
+        type: boolean
+        default: false
+      edit_telegram:
+        description: "Also edit the already-sent Telegram post"
+        type: boolean
+        default: true
+      notice:
+        description: "Also send a short «اصلاحیه» message in the channel, as a reply to the post"
+        type: boolean
+        default: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx tsx scripts/correct-article.ts
+        env:
+          MATCH: ${{ inputs.match }}
+          SLUG: ${{ inputs.slug }}
+          DAYS: ${{ inputs.days }}
+          APPLY: ${{ inputs.apply }}
+          EDIT_TELEGRAM: ${{ inputs.edit_telegram }}
+          NOTICE: ${{ inputs.notice }}
+          WRITER_VOICE: ${{ vars.WRITER_VOICE || 'babak' }}
+          WRITER_MODEL: ${{ vars.WRITER_MODEL || 'claude-haiku-5-5' }}
+          WRITER_MODEL_IMPORTANT: ${{ vars.WRITER_MODEL_IMPORTANT || 'claude-sonnet-5-5' }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHANNEL_ID: ${{ vars.TELEGRAM_CHANNEL_ID }}
+          SITE_URL: ${{ vars.SITE_URL }}
+          REVALIDATE_SECRET: ${{ secrets.REVALIDATE_SECRET }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: correction-backup
+          path: correction-backup.json
+          retention-days: 90

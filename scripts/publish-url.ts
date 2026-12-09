@@ -6,7 +6,7 @@
 import { adminDb } from "./lib/db";
 import { env, envBool } from "./lib/env";
 import { extractArticleText } from "./lib/extract";
-import { cleanArticle, writeArticle, WRITER_MODEL } from "./lib/ai";
+import { formatIssues, writeVerified, WRITER_MODEL } from "./lib/ai";
 import { refreshSite } from "./lib/revalidate";
 import { SOURCES } from "./sources";
 
@@ -39,7 +39,7 @@ async function main() {
   const dated0 = `[Editor note, not part of the source: the source was published on ${sourceDate.slice(0, 10)}; today is ${today}. Write every time reference relative to today, e.g. «در ماه مارس ۲۰۲۶» instead of «این ماه» or «روز دوشنبه».${note ? " " + note : ""}]\n\n${text}`;
   const dated = dated0 + background;
   const mode = source?.kind === "open" ? "translation" : "report";
-  const w = await writeArticle({
+  const verified = await writeVerified({
     model: WRITER_MODEL,
     mode,
     sourceName: source?.nameEn ?? new URL(url).hostname,
@@ -47,9 +47,14 @@ async function main() {
     publishedAt: new Date(sourceDate).toISOString(),
     text: sourceDate.slice(0, 10) === today && !note && !background ? text : dated,
     light: category === "entertainment",
-  });
-  const a = w && (await cleanArticle(w));
-  if (!a) throw new Error("Writer failed.");
+  }, { important: importance >= 4 || relevance >= 3 });
+  if (!verified) throw new Error("Writer failed.");
+  const a = verified.article;
+  if (!verified.fidelity.ok) {
+    console.error(`\n✗ The translation still changes the meaning of the source; not published:\n${formatIssues(verified.fidelity.issues)}`);
+    console.log(`\n${a.title_fa}\n\n${a.body_fa}`);
+    process.exit(1);
+  }
   console.log(`${a.title_fa}\n\n${a.summary_fa}\n\n${a.body_fa}\n\n--- Telegram ---\n${a.telegram_post}\n\nconfidence: ${a.confidence}; notes: ${a.notes_for_editor}`);
   if (!apply) return console.log("\nDry run: nothing saved.");
 

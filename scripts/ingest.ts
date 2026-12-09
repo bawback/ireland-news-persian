@@ -12,7 +12,7 @@ import { createHash } from "node:crypto";
 import { SOURCES, type Source } from "./sources";
 import { fetchFeed, type FeedItem } from "./lib/feeds";
 import { extractArticleText } from "./lib/extract";
-import { checkNovelty, classifyItems, cleanArticle, writeArticle, WRITER_MODEL, WRITER_MODEL_IMPORTANT, type Classification } from "./lib/ai";
+import { checkNovelty, classifyItems, writeVerified, WRITER_MODEL, WRITER_MODEL_IMPORTANT, type Classification } from "./lib/ai";
 import { adminDb } from "./lib/db";
 import { envBool, envInt } from "./lib/env";
 import { refreshSite } from "./lib/revalidate";
@@ -245,18 +245,26 @@ async function main() {
 
     const important = c.importance >= 4 || c.immigrant_relevance >= 3;
     const model = important ? WRITER_MODEL_IMPORTANT : WRITER_MODEL;
-    const written_ = await writeArticle({ model, mode, sourceName: s.nameEn, title: it.title, publishedAt: it.publishedAt, text, light: c.category === "entertainment", updateOf });
-    const article = written_ && (await cleanArticle(written_));
-    if (!article) {
+    // Written, then fact-checked against the source (stage of a law, certainty, numbers, who did what).
+    const verified = await writeVerified(
+      { model, mode, sourceName: s.nameEn, title: it.title, publishedAt: it.publishedAt, text, light: c.category === "entertainment", updateOf },
+      { important },
+    );
+    if (!verified) {
       await db.from("raw_items").update({ status: "failed" }).eq("url", it.url);
       continue;
     }
+    const article = verified.article;
 
     // Fully automatic by default: publish unless the writer only saw a headline/snippet.
     // With REQUIRE_REVIEW=true, uncertain or sensitive stories wait for a human instead.
-    const status = REQUIRE_REVIEW
-      ? c.sensitive || article.confidence !== "high" ? "pending_review" : "published"
-      : article.confidence === "low" ? "rejected" : "published";
+    // A story whose meaning still differs from the source after a second draft is never published
+    // automatically: it waits for a human in the admin page.
+    const status = !verified.fidelity.ok
+      ? "pending_review"
+      : REQUIRE_REVIEW
+        ? c.sensitive || article.confidence !== "high" ? "pending_review" : "published"
+        : article.confidence === "low" ? "rejected" : "published";
     const now = new Date().toISOString();
     const { data: inserted, error } = await db
       .from("articles")

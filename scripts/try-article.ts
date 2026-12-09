@@ -4,7 +4,7 @@
  * Needs only ANTHROPIC_API_KEY.
  */
 import { extractArticleText } from "./lib/extract";
-import { writeArticle } from "./lib/ai";
+import { formatIssues, writeVerified } from "./lib/ai";
 import { isolateForSocial } from "../src/lib/bidi";
 
 async function main() {
@@ -21,18 +21,22 @@ async function main() {
     process.exit(1);
   }
   const mode = modeArg === "translation" ? "translation" : "report";
-  const a = await writeArticle({
+  const verified = await writeVerified({
     mode,
     sourceName: new URL(url).hostname,
     title: "",
     publishedAt: new Date().toISOString(),
     text,
   });
-  if (!a) process.exit(1);
+  if (!verified) process.exit(1);
+  const a = verified.article;
   console.log(`\n# ${a.title_fa}\n\n${a.summary_fa}\n\n${a.body_fa}\n`);
   console.log("--- Telegram ---\n" + isolateForSocial(a.telegram_post));
   console.log("\n--- X ---\n" + isolateForSocial(a.x_post));
   console.log(`\nconfidence: ${a.confidence}\nnotes: ${a.notes_for_editor}`);
+  const f = verified.fidelity;
+  console.log(`\nfidelity: ${f.ok ? "OK" : "FAILED (would not be published)"}${f.aiChecked ? "" : " (AI check unavailable; only the stage guard ran)"}`);
+  if (f.issues.length) console.log(formatIssues(f.issues));
 }
 
 main().catch((e) => {

@@ -9,9 +9,9 @@ import { writeFileSync } from "node:fs";
 import { adminDb } from "./lib/db";
 import { envBool } from "./lib/env";
 import { extractArticleText } from "./lib/extract";
-import { cleanArticle, writeArticle, WRITER_MODEL } from "./lib/ai";
+import { formatIssues, writeVerified, WRITER_MODEL } from "./lib/ai";
 import { refreshSite } from "./lib/revalidate";
-import { telegramNewsText } from "./lib/telegram-format";
+import { editChannelPost } from "./lib/telegram";
 
 const dublinDate = (d: Date) => new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Dublin" }).format(d);
 
@@ -45,17 +45,21 @@ async function main() {
       console.log(`– skip (source text not available): ${r.slug}`);
       continue;
     }
-    const w = await writeArticle({
+    const verified = await writeVerified({
       mode: r.mode === "translation" ? "translation" : "report",
       sourceName: r.source_name,
       title: r.source_title ?? r.title_fa,
       publishedAt: r.published_at,
       text,
       light: r.category === "entertainment",
-    });
-    const a = w && (await cleanArticle(w));
-    if (!a || a.confidence === "low") {
+    }, { important: r.importance >= 4 || r.immigrant_relevance >= 3 });
+    const a = verified?.article;
+    if (!verified || !a || a.confidence === "low") {
       console.log(`– skip (writer failed or unsure): ${r.slug}`);
+      continue;
+    }
+    if (!verified.fidelity.ok) {
+      console.log(`– skip (new text still changes the meaning of the source): ${r.slug}\n${formatIssues(verified.fidelity.issues)}`);
       continue;
     }
     console.log(`• ${r.slug}\n    before: ${r.title_fa}\n    after:  ${a.title_fa}`);
@@ -82,27 +86,6 @@ async function main() {
   }
   console.log(`\n${done} of ${rows.length} articles ${apply ? "rewritten" : "would be rewritten"}.`);
   if (apply && done) await refreshSite();
-}
-
-async function editChannelPost(messageId: number, body: string, slug: string) {
-  const token = process.env.TELEGRAM_BOT_TOKEN;
-  const channel = process.env.TELEGRAM_CHANNEL_ID;
-  const site = process.env.SITE_URL;
-  if (!token || !channel || !site) return console.warn("  Telegram not configured; post not edited.");
-  const link = `${site}/news/${slug}`;
-  const res = await fetch(`https://api.telegram.org/bot${token}/editMessageText`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      chat_id: channel,
-      message_id: messageId,
-      text: telegramNewsText(body, link),
-      parse_mode: "HTML",
-      link_preview_options: { url: link, prefer_large_media: true },
-    }),
-  });
-  const json = (await res.json()) as { ok: boolean; description?: string };
-  console.log(json.ok ? `  ✓ Telegram post ${messageId} edited` : `  ✗ Telegram edit failed: ${json.description}`);
 }
 
 main().then(() => process.exit(0)).catch((e) => {

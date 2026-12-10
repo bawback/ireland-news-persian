@@ -7,6 +7,8 @@
  *  4. Drop duplicates of the same story
  *  5. Write the best items in Persian with the main model
  *  6. Save to the database (published, or waiting for review)
+ *
+ * At most DAILY_MAX stories a day, the most important ones: see scripts/lib/daily-cap.ts.
  */
 import { createHash } from "node:crypto";
 import { SOURCES, type Source } from "./sources";
@@ -17,6 +19,7 @@ import { adminDb } from "./lib/db";
 import { envBool, envInt } from "./lib/env";
 import { refreshSite } from "./lib/revalidate";
 import { addCoverage } from "./lib/coverage";
+import { budget, dublinDay, isBreaking, parseSlotHours, type DailyCapConfig } from "./lib/daily-cap";
 
 const MAX_AGE_HOURS = envInt("MAX_AGE_HOURS", 36);
 const MAX_ARTICLES_PER_RUN = envInt("MAX_ARTICLES_PER_RUN", 3);
@@ -27,6 +30,14 @@ const MAX_FUN_PER_RUN = envInt("MAX_FUN_PER_RUN", 1);
 const MIN_FUN_APPEAL = envInt("MIN_FUN_APPEAL", 2);
 const isFun = (c: Classification) => c.category === "entertainment" && c.fun_appeal >= MIN_FUN_APPEAL;
 const REQUIRE_REVIEW = envBool("REQUIRE_REVIEW", false); // false = fully automatic publishing
+// Daily cap: at most DAILY_MAX stories a day (Dublin time), released at the DAILY_SLOT_HOURS.
+// Stories that miss a slot wait up to CARRY_HOURS and compete again for the next one.
+const CAP: DailyCapConfig = {
+  dailyMax: envInt("DAILY_MAX", 7),
+  slotHours: parseSlotHours(process.env.DAILY_SLOT_HOURS, [8, 10, 12, 14, 16, 18, 20]),
+};
+const DAILY_FUN_MAX = envInt("DAILY_FUN_MAX", 1); // light stories count towards DAILY_MAX too
+const CARRY_HOURS = envInt("CARRY_HOURS", 24);
 
 const db = adminDb();
 const sourceById = new Map(SOURCES.map((s) => [s.id, s]));
@@ -121,6 +132,30 @@ function score(c: Classification, s: Source) {
   return c.importance * 2 + c.immigrant_relevance * 2 + s.priority / 5;
 }
 
+/** What has been published since Dublin midnight, and how much room is left this run. */
+async function todaysRoom() {
+  const day = dublinDay();
+  const { data, error } = await db.from("articles").select("category").eq("status", "published").gte("published_at", day.startIso);
+  if (error) throw error;
+  const published = data?.length ?? 0;
+  const fun = (data ?? []).filter((a) => a.category === "entertainment").length;
+  return { ...budget(published, day.hour, CAP), published, fun, hour: day.hour };
+}
+
+/** Good stories from earlier runs that have not been written yet (they did not get a slot). */
+async function waitingCandidates(exclude: Set<string>) {
+  const since = new Date(Date.now() - CARRY_HOURS * 3600_000).toISOString();
+  const { data, error } = await db
+    .from("raw_items")
+    .select("url, source_id, title, summary, published_at, category, importance, immigrant_relevance, sensitive, story_key")
+    .eq("status", "candidate")
+    .gte("created_at", since)
+    .order("created_at", { ascending: false })
+    .limit(300);
+  if (error) throw error;
+  return (data ?? []).filter((r) => !exclude.has(r.url) && r.story_key && r.category);
+}
+
 async function uniqueSlug(base: string): Promise<string> {
   const clean = base.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 70) || "news";
   const { data } = await db.from("articles").select("id").eq("slug", clean).limit(1);
@@ -131,10 +166,9 @@ async function main() {
   const all = await readAllFeeds();
   const fresh = await filterUnseen(all);
   console.log(`\n${all.length} items in feeds, ${fresh.length} new`);
-  if (!fresh.length) return;
 
   // Remember every new item so we never pay to process it twice.
-  const { error: insErr } = await db.from("raw_items").upsert(
+  const { error: insErr } = !fresh.length ? { error: null } : await db.from("raw_items").upsert(
     fresh.map((it) => ({
       url: it.url,
       source_id: it.sourceId,
@@ -174,6 +208,40 @@ async function main() {
     sameKeyCount.set(c.story_key, (sameKeyCount.get(c.story_key) ?? 0) + 1);
     if (!prev || s.priority > prev.s.priority) bestByStory.set(c.story_key, { it, c, s });
   }
+
+  // Stories that missed an earlier slot compete again with this run's new ones.
+  for (const r of await waitingCandidates(new Set(fresh.map((i) => i.url)))) {
+    const s = sourceById.get(r.source_id);
+    if (!s) continue;
+    const coveredBy = seenKeys.get(r.story_key);
+    if (coveredBy) {
+      await db.from("raw_items").update({ status: "duplicate" }).eq("url", r.url);
+      await addCoverage(db, coveredBy, s.nameEn);
+      continue;
+    }
+    const c: Classification = {
+      index: -1,
+      relevant: true,
+      category: r.category,
+      importance: r.importance ?? MIN_IMPORTANCE,
+      immigrant_relevance: r.immigrant_relevance ?? 0,
+      sensitive: !!r.sensitive,
+      story_key: r.story_key,
+      fun_appeal: r.category === "entertainment" ? MIN_FUN_APPEAL : 0, // not stored; it passed the bar before
+    };
+    const it: FeedItem = { sourceId: r.source_id, url: r.url, title: r.title, summary: r.summary ?? "", content: "", publishedAt: r.published_at };
+    const prev = bestByStory.get(c.story_key);
+    sameKeyCount.set(c.story_key, (sameKeyCount.get(c.story_key) ?? 0) + 1);
+    if (!prev || s.priority > prev.s.priority) bestByStory.set(c.story_key, { it, c, s });
+  }
+
+  const room = await todaysRoom();
+  console.log(
+    `Today (Dublin ${room.hour}:xx): ${room.published}/${CAP.dailyMax} published; room now ${room.regular}, ${room.breaking} for breaking news`,
+  );
+  if (!room.breaking) return console.log("Daily cap reached; the best waiting stories compete again tomorrow.");
+  if (!room.regular && ![...bestByStory.values()].some((x) => isBreaking(x.c)))
+    return console.log("No slot open now; waiting stories compete at the next slot.");
 
   const coveredArticles = await recentArticles();
   const covered = coveredArticles.map((a) => a.source_title).filter(Boolean);
@@ -222,6 +290,8 @@ async function main() {
       continue;
     }
     if (fun ? f >= MAX_FUN_PER_RUN : n >= MAX_ARTICLES_PER_RUN) continue;
+    // Daily cap: a story waits for the next slot unless it is breaking news.
+    if (chosen.length >= (isBreaking(cand.c) ? room.breaking : room.regular) || (fun && room.fun + f >= DAILY_FUN_MAX)) continue;
     if (v?.verdict === "update") {
       const old = coveredArticles[v.same_as];
       if (!old || !v.new_facts.trim()) continue;

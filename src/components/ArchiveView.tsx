@@ -9,7 +9,9 @@ import { Breadcrumbs } from "./Breadcrumbs";
 import { JsonLd } from "./JsonLd";
 import { Pagination } from "./Pagination";
 
-export const PER_PAGE = 30;
+import { PER_PAGE } from "@/lib/page-exists";
+
+export { PER_PAGE };
 
 /** Page number from a "/page/[n]" segment; anything but a whole number above 1 is a 404. */
 export function pageNumber(n: string): number {
